@@ -1,0 +1,282 @@
+Mevcut kodunuz temel işlevi görüyor ancak VPS üzerinde "arka planda" (uyurken) çalışması için en verimli ve güvenli yöntem PHP scriptini doğrudan tarayıcıdan veya manuel olarak çalıştırmak değildir. Tarayıcı zaman aşımına (timeout) uğrar, bağlantı kopar ve işlem yarım kalır.
+
+Bunu gerçek bir arka plan servisine dönüştürmek için şu 3 adımı uygulamanız gerekir:
+
+Cron Job (Zamanlayıcı): İşlemi belirli aralıklarla (örn. her 5 dakikada) tetiklemek.
+CLI Modu: Tarayıcı çıktıları yerine doğrudan sunucu komut satırında çalışmak (set_time_limit gereksizdir).
+Ollama Performansı: qwen2.5:1.5b modeli çok hızlıdır ancak prompt yapısı ve JSON zorlaması bazen hata verebilir. Bunu optimize edelim.
+İşte VPS'inizde uyurken bile çalışacak, sunucuyu kilitlemeyecek ve hatasız çalışan Revize Edilmiş Kod Yapısı:
+
+1. Adım: PHP Kodunu CLI (Komut Satırı) Uyumlu Hale Getirin
+Bu kodu seo_bot.php olarak kaydedin. Tarayıcıda açılmak için değil, terminalden çalışmak için optimize edilmiştir.
+
+php
+<?php
+/**
+ * VPS Arka Plan SEO Botu (CLI Modu - Cron Job Uyumlu)
+ * Ollama Qwen 2.5 Entegrasyonu
+ */
+
+// --- AYARLAR ---
+$host = 'localhost';
+$db   = 'sql_oniklotho_xyz'; 
+$user = 'sql_oniklotho_xyz'; 
+$pass = 'lavanta35K.';       
+$charset = 'utf8mb4';
+$tablo_adi = 'contents';
+
+// Ollama Ayarları (Localhost yerine sunucu IP'si de olabilir ama genelde 127.0.0.1 yeterlidir)
+$ollama_url = 'http://127.0.0.1:11434/api/generate';
+$ollama_model = 'qwen2.5:1.5b'; 
+
+// Log Dosyası (Mutlak yol kullanın, web dizini dışına da yazabilirsiniz)
+$log_file = '/var/log/seo_bot.log'; // Veya /www/wwwroot/oniklotho.xyz/logs/seo_bot.log
+
+// --- FONKSİYONLAR ---
+
+function write_log($message) {
+    global $log_file;
+    $time = date('Y-m-d H:i:s');
+    $formatted_msg = "[$time] $message\n";
+    
+    // CLI çıktısı (Terminalde görmek için)
+    echo $formatted_msg;
+    
+    // Dosyaya yazma
+    if ($log_file && is_writable(dirname($log_file))) {
+        file_put_contents($log_file, $formatted_msg, FILE_APPEND);
+    }
+}
+
+function ollama_gelismis_seo($orijinal_metin, $baslik, $url, $model) {
+    // Prompt'u optimize ettik: Modelin daha az hata yapması için "System" benzeri bir yapı kuruyoruz.
+    // Qwen 2.5 JSON konusunda iyidir ama net talimat şarttır.
+    
+    $prompt = <<<PROMPT
+Sen uzman bir teknoloji editörüsün. Aşağıdaki başlık ve metni analiz et.
+BAŞLIK: {$baslik}
+METİN: {$orijinal_metin}
+
+GÖREVLER:
+1. Metni "Cyberpunk/Distopik" üslupla, özgün bir Türkçe hikayeye dönüştür.
+2. Bunun profesyonel İngilizce çevirisini yap.
+3. 160 karakterlik SEO uyumlu meta açıklama yaz.
+4. En popüler 5 anahtar kelime belirle (virgülle ayır).
+5. 1-10 arası ondalıklı bir puan ver.
+6. Tahmini piyasa fiyatını TL cinsinden belirt.
+
+ÇIKTI FORMATI:
+SADECE geçerli JSON döndür. Markdown bloğu kullanma. Başka metin ekleme.
+{
+  "icerik_tr": "...",
+  "icerik_en": "...",
+  "meta_desc": "...",
+  "meta_keys": "...",
+  "rating": <sayı>,
+  "price": <sayı>
+}
+PROMPT;
+
+    $data = [
+        "model" => $model,
+        "prompt" => $prompt,
+        "stream" => false,
+        "format" => "json", // Qwen 2.5 bu parametreyi destekler
+        "options" => [
+            "temperature" => 0.7, // Yaratıcılık dengesi
+            "num_predict" => 2048 // Uzun içerik için limit artırıldı
+        ]
+    ];
+
+    $ch = curl_init($url);
+    
+    curl_setopt_array($ch, [
+        CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_POST           => true,
+        CURLOPT_POSTFIELDS     => json_encode($data),
+        CURLOPT_HTTPHEADER     => ['Content-Type: application/json'],
+        CURLOPT_TIMEOUT        => 120, // 2 dakika (Qwen 1.5b çok hızlıdır)
+        CURLOPT_CONNECTTIMEOUT => 10
+    ]);
+
+    $response = curl_exec($ch);
+    $curl_error = curl_error($ch);
+    $http_code = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+    curl_close($ch);
+
+    if ($curl_error || $http_code !== 200) {
+        write_log("Ollama Hatası: " . ($curl_error ?: "HTTP Kodu: $http_code"));
+        return null;
+    }
+
+    $result = json_decode($response, true);
+    
+    if (!isset($result['response'])) {
+        write_log("Ollama Boş Yanıt Döndürdü.");
+        return null;
+    }
+
+    $raw_json = trim($result['response']);
+
+    // Güvenlik: Markdown bloklarını temizle (```json ... ```)
+    if (preg_match('/```(?:json)?\s*(.*?)\s*```/is', $raw_json, $matches)) {
+        $raw_json = $matches[1];
+    } elseif (preg_match('/^\{.*\}$/s', $raw_json, $matches)) {
+        // Eğer sadece JSON varsa direkt al
+        $raw_json = $matches[0];
+    }
+
+    $decoded = json_decode($raw_json, true);
+    
+    if (json_last_error() !== JSON_ERROR_NONE || !is_array($decoded)) {
+        write_log("JSON Parse Hatası: " . json_last_error_msg());
+        // Hata ayıklama için logla ama döngüyü kırma
+        return null;
+    }
+
+    $required_keys = ['icerik_tr', 'icerik_en', 'meta_desc', 'meta_keys', 'rating', 'price'];
+    foreach ($required_keys as $key) {
+        if (!isset($decoded[$key])) {
+            write_log("Eksik Alan: '$key'");
+            return null;
+        }
+    }
+
+    return $decoded;
+}
+
+// --- ANA İŞLEM (CLI BAŞLANGICI) ---
+
+write_log("=== BOT BAŞLATILIYOR (CLI Modu) ===");
+
+try {
+    // Veritabanı Bağlantısı
+    $dsn = "mysql:host=$host;dbname=$db;charset=$charset";
+    $pdo = new PDO($dsn, $user, $pass, [
+        PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
+        PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC
+    ]);
+
+    // İşlenecek kayıtları çek (Batch işlemi: Her seferinde 5 kayıt)
+    // seo_ok=0 olanları al. Hata durumunda seo_ok=2 yapıyoruz ki sonsuz döngü olmasın.
+    $query = "SELECT id, content_name, content_description 
+              FROM `$tablo_adi` 
+              WHERE seo_ok = 0 
+                AND content_description IS NOT NULL 
+                AND TRIM(content_description) != '' 
+              LIMIT 5"; 
+
+    $stmt = $pdo->query($query);
+    $icerikler = $stmt->fetchAll();
+
+    if (empty($icerikler)) {
+        write_log("İşlenecek kayıt yok. Bot duruyor.");
+        exit(0); // Başarılı çıkış kodu
+    }
+
+    write_log(count($icerikler) . " adet kayıt işleme alındı.");
+
+    foreach ($icerikler as $icerik) {
+        $id = (int)$icerik['id'];
+        $baslik = htmlspecialchars_decode($icerik['content_name']);
+        $eski_metin = $icerik['content_description'];
+        
+        write_log("İşleniyor: ID #$id - '$baslik'");
+
+        try {
+            // AI İşlemi
+            $ai_data = ollama_gelismis_seo($eski_metin, $baslik, $ollama_url, $ollama_model);
+
+            if ($ai_data) {
+                // İçerik Birleştirme
+                $birlesik_icerik = $ai_data['icerik_tr'] . "\n<br><hr><br><strong>English Overview:</strong><br>\n" . $ai_data['icerik_en'];
+                
+                // Meta Temizliği
+                $meta_desc = strip_tags($ai_data['meta_desc']);
+                $meta_keys = strip_tags($ai_data['meta_keys']);
+                
+                $rating = floatval($ai_data['rating']);
+                $price = floatval($ai_data['price']);
+
+                $rating_price_html = "<div class='ai-stats' style='background:#f0f4f8; padding:10px; border-left:4px solid #007bff; margin:15px 0;'>";
+                $rating_price_html .= "<strong>AI Rating:</strong> {$rating}/10 | <strong>Est. Value:</strong> {$price} TL</div><br>";
+                
+                $final_icerik = $rating_price_html . $birlesik_icerik;
+
+                // Güncelleme
+                $updateStmt = $pdo->prepare("UPDATE `$tablo_adi` SET 
+                    content_description = :icerik, 
+                    content_meta_desc = :meta_desc, 
+                    content_meta_key = :meta_keys,
+                    seo_ok = 1 
+                    WHERE id = :id");
+                    
+                $updateStmt->execute([
+                    ':icerik' => $final_icerik,
+                    ':meta_desc' => $meta_desc,
+                    ':meta_keys' => $meta_keys,
+                    ':id'   => $id
+                ]);
+                
+                write_log("ID #$id Başarılı.");
+
+            } else {
+                // AI Hata verdiyse kaydı "Hatalı" olarak işaretle (Sonsuz döngüden kaçınmak için)
+                throw new Exception("AI Yanıtı Geçersiz");
+            }
+
+        } catch (Exception $e) {
+            write_log("ID #$id Başarısız: " . $e->getMessage() . " -> seo_ok=2 yapıldı.");
+            
+            // Hatalı kaydı işaretle ki tekrar denemesin
+            $errorStmt = $pdo->prepare("UPDATE `$tablo_adi` SET seo_ok = 2 WHERE id = :id");
+            $errorStmt->execute([':id' => $id]);
+        }
+
+        // CPU yükünü düşürmek için kısa bekleme (Qwen 1.5b hızlıdır, 3 saniye yeterli)
+        sleep(3); 
+    }
+
+} catch (Exception $e) {
+    write_log("KRİTİK HATA: " . $e->getMessage());
+    exit(1); // Hata çıkış kodu
+}
+
+write_log("=== TUR TAMAMLANDI ===");
+exit(0);
+?>
+2. Adım: Sunucuda Cron Job Kurulumu (En Kritik Kısım)
+Bu kod artık tarayıcıda çalışmaz, terminalde çalışır. VPS'inizdeki işleri otomatik yapmak için Cron kullanmalısınız.
+
+SSH ile sunucunuza bağlanın.
+crontab -e komutunu yazın (veya nano /etc/crontab).
+Aşağıdaki satırı ekleyin:
+bash
+# Her 5 dakikada bir SEO botunu çalıştır
+*/5 * * * * php /www/wwwroot/oniklotho.xyz/seo_bot.php >> /var/log/seo_cron.log 2>&1
+(Not: /www/wwwroot/oniklotho.xyz/ yolunu kendi dosya yolunuzla değiştirin. php komutunun çalıştığından emin olmak için which php ile PHP yolunu kontrol edebilirsiniz, örn: /usr/bin/php)
+
+Bu ne işe yarar?
+
+Siz uyurken bile sunucu her 5 dakikada bir bu scripti arka planda başlatır.
+Tarayıcı zaman aşımı (timeout) sorunu olmaz.
+Script bittiğinde kendi kendini kapatır, kaynak tüketmez.
+3. Adım: Performans ve Güvenlik İyileştirmeleri
+Kodunuzda yaptığım önemli değişiklikler ve nedenleri:
+
+set_time_limit(0) Kaldırıldı: CLI modunda bu ayar gereksizdir, zaten zaman aşımı yoktur.
+Batch İşlem (LIMIT 5): Tek seferde tüm veritabanını çekip işlemek yerine her turda 5 kayıt işliyoruz. Bu sayede:
+VPS RAM'i şişmez.
+Ollama modeli çökmez.
+Bir hata olursa sadece o turdaki kayıtlar etkilenir, tüm sistem donmaz.
+seo_ok = 2 Mantığı: Eğer AI bir kayıt için başarısız olursa (JSON format hatası vb.), bu kaydı 1 yerine 2 olarak işaretliyorum. Böylece script sonsuz döngüde o hatalı kaydı tekrar tekrar denemekle zaman kaybetmez.
+Prompt Optimizasyonu: Qwen 2.5 modeli için prompt'u daha net hale getirdim ve temperature parametresi ekledim. Bu, modelin daha tutarlı JSON üretmesini sağlar.
+Markdown Temizliği: Model bazen ```json bloğu içinde çıktı verebilir. Kodda bunu temizleyen regex eklendi.
+Nasıl Test Edersiniz?
+Dosyayı sunucuya yükleyin (seo_bot.php).
+SSH üzerinden şu komutu çalıştırın:
+bash
+php /www/wwwroot/oniklotho.xyz/seo_bot.php
+Çıktıları ekranda göreceksiniz ve /var/log/seo_bot.log dosyasına yazılacaktır.
+Eğer hata yoksa, Cron job'ı ekleyin ve birkaç dakika bekleyip logları kontrol edin.
+Bu yapı ile VPS'iniz gece boyunca sessizce çalışıp sabahınız içeriğinizin %100 AI destekli, SEO uyumlu ve İngilizce çevirili halini hazır bulacaksınız.
